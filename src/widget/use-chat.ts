@@ -355,11 +355,11 @@ export function useChat({ endpoint, realtime, typingEndpoint }: UseChatOptions):
     }
   }, []);
 
-  const pollOnce = useCallback(async (): Promise<void> => {
+  const pollOnce = useCallback(async (fullHistory = false): Promise<void> => {
     const { token, messages } = stateRef.current;
     if (token === null) return;
     try {
-      const res = await fetchWithTimeout(historyUrl(endpoint, token, lastCursor(messages)), {
+      const res = await fetchWithTimeout(historyUrl(endpoint, token, fullHistory ? null : lastCursor(messages)), {
         method: "GET",
         headers: { accept: "application/json" },
       });
@@ -389,9 +389,14 @@ export function useChat({ endpoint, realtime, typingEndpoint }: UseChatOptions):
   const handleStatus = useCallback(
     (s: "open" | "closed"): void => {
       if (s === "closed") startPoll();
-      else stopPoll();
+      else {
+        stopPoll();
+        // Recupera respostas enviadas antes da assinatura (ou durante a reconexão).
+        // Sem cursor: respostas e entrada podem compartilhar o mesmo timestamp.
+        void pollOnce(true);
+      }
     },
-    [startPoll, stopPoll],
+    [startPoll, stopPoll, pollOnce],
   );
 
   const handleEvent = useCallback((e: ChatEvent): void => {

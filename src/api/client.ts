@@ -1,6 +1,17 @@
 // src/api/client.ts — Adapter REST da Evolution API v2 (fetch injetável p/ testes).
 import { ChatError } from "../errors";
-import type { PresenceState } from "../types";
+import type { EvolutionIntegration, PresenceState } from "../types";
+import { normalizePhone } from "./phone";
+
+export type { EvolutionIntegration } from "../types";
+
+export interface EvolutionVisitorMessage {
+  numberId: string;
+  messageId: string;
+  remoteJid: string;
+  pushName: string;
+  text: string;
+}
 
 export interface EvolutionFetch { (url: string, init: RequestInit): Promise<Response>; } // ponto de injeção (DI)
 
@@ -9,6 +20,8 @@ export interface CreateGroupResult { groupJid: string; }
 
 export interface EvolutionClient {
   sendText(instance: string, number: string, text: string): Promise<SendTextResult>;
+  /** Injeta entrada do visitante no canal EVOLUTION para IA/Chatwoot. Opcional para adapters legados. */
+  receiveEvolutionMessage?(message: EvolutionVisitorMessage): Promise<SendTextResult>;
   /**
    * Verifica se os números existem no WhatsApp (Baileys onWhatsApp via REST).
    * Evolution v2: POST /chat/whatsappNumbers/{instance}, body { numbers } — a resposta
@@ -29,16 +42,16 @@ export interface EvolutionClient {
   logout(instance: string): Promise<void>;
   getConnectionState(instance: string): Promise<"open" | "connecting" | "close">;
   connectQR(instance: string): Promise<{ qrBase64: string | null; pairingCode: string | null }>;
-  setWebhook(instance: string, url: string, events: string[]): Promise<void>;
+  setWebhook(instance: string, url: string, events: string[], options?: { webhookByEvents?: boolean }): Promise<void>;
   /** Cria a instância na Evolution (one-time). Exige a apiKey com permissão de criação. */
-  createInstance(instance: string, integration?: "WHATSAPP-BAILEYS" | "WHATSAPP-BUSINESS"): Promise<void>;
+  createInstance(instance: string, integration?: EvolutionIntegration, number?: string): Promise<void>;
   /**
    * Garante que a instância existe (idempotente): se `getConnectionState` responde
    * (qualquer estado), não faz nada; só chama `createInstance` quando a leitura falha
    * (instância inexistente). Assim o LMS gerencia o ciclo de vida sem criar manualmente
-   * na Evolution — o único passo humano é escanear o QR de pareamento.
+   * na Evolution. No canal EVOLUTION, informe o número cadastrado; não há QR.
    */
-  ensureInstance(instance: string): Promise<void>;
+  ensureInstance(instance: string, integration?: EvolutionIntegration, number?: string): Promise<void>;
 }
 
 export class EvolutionApiError extends Error {
@@ -122,6 +135,17 @@ export function createEvolutionClient(cfg: { baseUrl: string; apiKey: string; fe
   }
 
   return {
+    async receiveEvolutionMessage(message) {
+      const res = await requestJson("receiveEvolutionMessage", "POST", "/webhook/evolution", {
+        numberId: message.numberId,
+        key: { id: message.messageId, remoteJid: message.remoteJid, fromMe: false },
+        pushName: message.pushName,
+        message: { conversation: message.text },
+        messageType: "conversation",
+      });
+      if (res.json.status !== "success") throw new EvolutionApiError(res.status, res.text, res.operation);
+      return { waMessageId: message.messageId };
+    },
     async sendText(instance, number, text) {
       const res = await requestJson("sendText", "POST", `/message/sendText/${instance}`, { number, text });
       return { waMessageId: requireString(res, "key", "id") };
@@ -198,26 +222,30 @@ export function createEvolutionClient(cfg: { baseUrl: string; apiKey: string; fe
       };
     },
 
-    async createInstance(instance, integration = "WHATSAPP-BAILEYS") {
-      await request("createInstance", "POST", "/instance/create", { instanceName: instance, integration });
+    async createInstance(instance, integration = "WHATSAPP-BAILEYS", number) {
+      const registeredNumber = integration === "EVOLUTION" ? normalizePhone(number ?? "") : number;
+      await request("createInstance", "POST", "/instance/create", {
+        instanceName: instance, integration,
+        ...(registeredNumber === undefined ? {} : { number: registeredNumber }),
+        ...(integration === "EVOLUTION" ? { qrcode: false } : {}),
+      });
     },
 
-    async ensureInstance(instance) {
+    async ensureInstance(instance, integration = "WHATSAPP-BAILEYS", number) {
       try {
         await fetchConnectionState(instance); // existe (qualquer estado) → ok, não faz nada
         return;
       } catch {
         // instância inexistente (ou erro de leitura) → tenta criar
       }
-      await this.createInstance(instance);
+      await this.createInstance(instance, integration, number);
     },
 
-    async setWebhook(instance, url, events) {
-      // webhookByEvents:true → entrega SÓ os eventos listados (explícito e determinístico).
-      // Assim garantimos que PRESENCE_UPDATE chega sem depender do default "todos os eventos"
-      // da instância (que pode não incluir presença).
+    async setWebhook(instance, url, events, options) {
+      // events filtra os eventos. webhookByEvents acrescenta um sufixo por evento à URL;
+      // use false para a rota única createWebhookRoute do SDK.
       await request("setWebhook", "POST", `/webhook/set/${instance}`, {
-        webhook: { enabled: true, url, events, webhookByEvents: true, webhookBase64: false },
+        webhook: { enabled: true, url, events, webhookByEvents: options?.webhookByEvents ?? true, webhookBase64: false },
       });
     },
   };

@@ -111,7 +111,7 @@ export function parseWebhookEvent(payload: unknown): ParsedWebhook {
     return parsePresence(data);
   }
 
-  if (event !== "messagesupsert") {
+  if (event !== "messagesupsert" && event !== "sendmessage") {
     return { kind: "ignored", reason: `evento não tratado: ${rawEvent}` };
   }
 

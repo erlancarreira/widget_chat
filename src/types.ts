@@ -3,6 +3,7 @@
 export type ChatMessageDirection = "visitor" | "owner" | "system";
 export type ChatMessageStatus = "pending" | "sent" | "failed";
 export type ChatSessionStatus = "active" | "closed" | "failed";
+export type EvolutionIntegration = "WHATSAPP-BAILEYS" | "WHATSAPP-BUSINESS" | "EVOLUTION";
 
 /** Mensagem persistida (domínio). */
 export interface ChatMessage {
@@ -46,12 +47,14 @@ export interface ChatConfig {
   platformNumber: string; // número da plataforma que recebe a conversa
   evolutionUrl: string; // ex.: https://evolution.erlancarreira.com.br
   instance: string;
+  /** Canal da instância. Padrão: WHATSAPP-BAILEYS. EVOLUTION usa platformNumber como numberId. */
+  integration?: EvolutionIntegration;
   apiKey: string;
   welcome: string;
   closeHours: number; // inatividade p/ fechar (0 = nunca)
   leaveOnClose: boolean;
   webhookToken: string;
-  /** true (padrão) = cria um grupo por visitante; false = conversa 1:1 direta com a plataforma. */
+  /** true (padrão) = grupo; false = direto. Sempre desabilitado no canal EVOLUTION. */
   createGroup?: boolean;
   /** URL pública da imagem de capa do grupo (opcional; ignora se vazia). */
   groupImage?: string;

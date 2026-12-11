@@ -171,6 +171,13 @@ describe("createSupabaseTransport", () => {
     await expect(transport.publish(TOKEN, EVENT)).rejects.toThrow(/timed out/);
   });
 
+  it("não inclui o token de acesso da sessão em erros de broadcast", async () => {
+    const transport = createSupabaseTransport(clientWithSend(async () => "error"));
+    const error = await transport.publish(TOKEN, EVENT).catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(Error);
+    expect(String(error)).not.toContain(TOKEN);
+  });
+
   it("propaga a exceção do send", async () => {
     const transport = createSupabaseTransport(
       clientWithSend(async () => {

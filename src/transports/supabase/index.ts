@@ -83,7 +83,8 @@ export function createSupabaseTransport(admin: SupabaseClient): RealtimeTranspor
       // Rejeitar em não-'ok' é intencional: o bridge (Task 6) captura e devolve
       // handled:false, acionando a reentrega idempotente do webhook.
       if (response !== "ok") {
-        throw new Error(`Supabase broadcast "${channel}" não entregue: ${response}`);
+        // The channel contains the session bearer token; callers may log errors.
+        throw new Error(`Supabase broadcast não entregue: ${response}`);
       }
     },
   };

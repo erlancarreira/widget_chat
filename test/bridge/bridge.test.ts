@@ -59,7 +59,7 @@ function mockClient(over: ClientOverrides = {}) {
   const createGroup = vi.fn(
     over.createGroup ?? (async (): Promise<CreateGroupResult> => ({ groupJid: GROUP_JID })),
   );
-  const setGroupPicture = vi.fn(async (_instance: string, _jid: string, _url: string) => undefined);
+  const setGroupPicture = vi.fn<EvolutionClient["setGroupPicture"]>(async () => undefined);
   const client: EvolutionClient = {
     sendText,
     createGroup,

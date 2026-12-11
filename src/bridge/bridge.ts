@@ -52,6 +52,10 @@ export interface ChatBridgeDeps {
   transport: RealtimeTransport;
   /** Relógio injetável (testes determinísticos). Default: `() => new Date()`. */
   clock?: Clock;
+  /** Porta digest: chave de publicacao (default legado: realtimeToken). */
+  publishKey?: (session: ChatSession) => string;
+  /** Porta digest: emite token novo somente na retomada em startChat. */
+  rotateOnResume?: (session: ChatSession) => Promise<string>;
 }
 
 // Limites de entrada (validados aqui, exibidos como 422 pela rota).
@@ -131,6 +135,10 @@ export class ChatBridge {
     return this.config;
   }
 
+  private publish(session: ChatSession, event: Parameters<RealtimeTransport["publish"]>[1]): Promise<void> {
+    return this.deps.transport.publish(this.deps.publishKey?.(session) ?? session.realtimeToken, event);
+  }
+
   setConfig(cfg: ChatConfig): void {
     this.config = cfg;
   }
@@ -168,8 +176,17 @@ export class ChatBridge {
     // Só reaproveita se a sessão estiver ativa; se o grupo sumiu no WhatsApp (visitante
     // saiu/apagou), encerramos a sessão antiga e deixamos o fluxo abaixo recriar um grupo
     // novo para o mesmo visitante (auto-recuperação — sem grupo zumbi preso no histórico).
-    const existing = await store.getSessionByVisitorPhone(phone);
+    let existing = await store.getSessionByVisitorPhone(phone);
+    if (cfg.integration === "EVOLUTION" && existing?.groupJid != null) {
+      await this.closeSessionCleanup(existing, "channel_changed");
+      existing = null;
+    }
     if (existing !== null && existing.status === "active") {
+      if (this.deps.rotateOnResume) existing = { ...existing, realtimeToken: await this.deps.rotateOnResume(existing) };
+      if (cfg.integration === "EVOLUTION") {
+        await this.sendVisitorMessage(existing.realtimeToken, message);
+        return { session: existing, messages: await store.listMessages(existing.id) };
+      }
       const firstTarget =
         existing.groupJid === null
           ? toWhatsappJid(normalizePhone(cfg.platformNumber))
@@ -207,17 +224,19 @@ export class ChatBridge {
     // como "canal inalcançável" para o time retornar por outro meio. Checador indisponível
     // → segue sem validar: a checagem nunca é ponto único de falha do atendimento.
     let visitorOnWhatsApp = true;
-    try {
-      const checks = await this.deps.client.validateWhatsAppNumbers(cfg.instance, [phone]);
-      if (checks[0]?.exists === false) visitorOnWhatsApp = false;
-    } catch (error) {
-      console.warn("[evolution-chat] validação de número indisponível (seguindo sem validar):", error);
+    if (cfg.integration !== "EVOLUTION") {
+      try {
+        const checks = await this.deps.client.validateWhatsAppNumbers(cfg.instance, [phone]);
+        if (checks[0]?.exists === false) visitorOnWhatsApp = false;
+      } catch (error) {
+        console.warn("[evolution-chat] validação de número indisponível (seguindo sem validar):", error);
+      }
     }
 
     const code = generateSessionCode();
     const visitorJid = toWhatsappJid(phone);
     const platformJid = toWhatsappJid(normalizePhone(cfg.platformNumber));
-    const direct = cfg.createGroup === false;
+    const direct = cfg.integration === "EVOLUTION" || cfg.createGroup === false;
     // Sem WhatsApp confirmado: NÃO passamos o número do visitante no createGroup — o grupo
     // nasce determinístico só com a plataforma, em vez de apostar na retratação interna.
     const participants =
@@ -252,6 +271,17 @@ export class ChatBridge {
       userAgent: input.userAgent ?? null,
       consentAt: input.consent === true ? atIso : null,
     });
+
+    if (cfg.integration === "EVOLUTION") {
+      try {
+        // Persiste a entrada antes de disparar a IA. Uma resposta pode chegar durante o POST.
+        await this.sendVisitorMessage(session.realtimeToken, message);
+      } catch (error) {
+        await store.markStatus(session.id, "failed");
+        throw error;
+      }
+      return { session, messages: await store.listMessages(session.id) };
+    }
 
     // Em modo direto a conversa é 1:1 com a plataforma; senão, vai para o grupo.
     let firstTarget: string;
@@ -296,7 +326,7 @@ export class ChatBridge {
           "Confira o número informado ou deixe um contato alternativo (e-mail/telefone) para retorno.",
         status: "sent",
       });
-      await this.deps.transport.publish(session.realtimeToken, { type: "message", message: notice });
+      await this.publish(session, { type: "message", message: notice });
       return { session, messages: [initial, notice] };
     }
 
@@ -311,6 +341,10 @@ export class ChatBridge {
     const session = await store.getSessionByToken(token);
     if (session === null) throw new ChatError("Sessão não encontrada", "session_not_found");
     if (session.status !== "active") throw new ChatError("Sessão encerrada", "session_closed");
+    if (cfg.integration === "EVOLUTION" && session.groupJid !== null) {
+      await this.closeSessionCleanup(session, "channel_changed");
+      throw new ChatError("Inicie uma nova conversa para usar o canal Evolution", "session_closed");
+    }
     const body = requireText(text, MESSAGE_MIN, MESSAGE_MAX, "Mensagem");
 
     // Destino: grupo (modo grupo) ou número da plataforma (modo direto 1:1, groupJid nulo).
@@ -330,8 +364,8 @@ export class ChatBridge {
 
     let waMessageId: string;
     try {
-      ({ waMessageId } = await this.deps.client.sendText(
-        cfg.instance,
+      ({ waMessageId } = await this.deliverVisitorMessage(
+        cfg, session, body,
         target,
         formatFollowup(session.visitorName, body),
       ));
@@ -339,7 +373,7 @@ export class ChatBridge {
       await store.updateMessageStatus(pending.id, "failed");
       // Se o destino sumiu (grupo saiu/apagado, número bloqueado), encerra a sessão com
       // aviso claro e sai do grupo órfão (best-effort) em vez de deixar o composer travado.
-      if (isTargetGoneError(error)) {
+      if (cfg.integration !== "EVOLUTION" && isTargetGoneError(error)) {
         await this.closeSessionCleanup(session, "send_target_gone", {
           systemMessage:
             "Não foi possível entregar a mensagem: o grupo não está mais disponível. Conversa encerrada — inicie uma nova para continuar.",
@@ -348,7 +382,7 @@ export class ChatBridge {
       throw new ChatError("Falha ao enviar mensagem para o grupo", "send_failed", error);
     }
 
-    await store.registerSentMessageId(session.id, waMessageId);
+    if (cfg.integration !== "EVOLUTION") await store.registerSentMessageId(session.id, waMessageId);
     await store.updateMessageStatus(pending.id, "sent");
     await store.touchSession(session.id, this.clock().toISOString());
 
@@ -363,20 +397,35 @@ export class ChatBridge {
    */
   async handleWebhook(payload: unknown): Promise<{ handled: boolean }> {
     try {
+      const evolution = this.getConfig().integration === "EVOLUTION";
+      if (payload && typeof payload === "object") {
+        const envelope = payload as Record<string, unknown>;
+        if (evolution && typeof envelope.instance === "string" && envelope.instance !== this.getConfig().instance) {
+          return { handled: false };
+        }
+        if (!evolution && typeof envelope.event === "string" &&
+          envelope.event.replace(/[._-]/g, "").toLowerCase() === "sendmessage") {
+          return { handled: false };
+        }
+      }
       const parsed = parseWebhookEvent(payload);
       if (parsed.kind === "group_participants") {
+        if (evolution) return { handled: false };
         return await this.handleGroupParticipants(parsed.event);
       }
       if (parsed.kind === "presence") {
         return await this.handlePresence(parsed.event);
       }
       if (parsed.kind !== "message") return { handled: false }; // connection.update / ignored
+      // Entradas do widget já estão persistidas; só respostas da instância retornam ao visitante.
+      if (evolution && (!parsed.event.fromMe || parsed.event.jid.endsWith("@g.us"))) return { handled: false };
 
       const now = this.clock();
       const decision = await this.router.decide(parsed.event, now);
       if (decision.action !== "route") return { handled: false }; // echo / unknown_session / not_text / ignore
 
       const { session, direction, text } = decision;
+      if (evolution && (session.status !== "active" || session.groupJid !== null)) return { handled: false };
       const waMessageId = parsed.event.waMessageId;
 
       // F2: idempotência de reentrega. A Evolution reenvia a mesma mensagem sempre que
@@ -394,12 +443,29 @@ export class ChatBridge {
         status: "sent",
       });
       await this.deps.store.touchSession(session.id, now.toISOString());
-      await this.deps.transport.publish(session.realtimeToken, { type: "message", message });
+      await this.publish(session, { type: "message", message });
       return { handled: true };
     } catch (error) {
       console.error("[evolution-chat] webhook não processado:", error);
       return { handled: false };
     }
+  }
+
+  /** Evolution recebe mensagens do visitante; sendText é a saída da IA/atendente. */
+  private async deliverVisitorMessage(
+    cfg: ChatConfig, session: ChatSession, text: string, target: string, whatsappText: string,
+  ): Promise<{ waMessageId: string }> {
+    if (cfg.integration !== "EVOLUTION") return this.deps.client.sendText(cfg.instance, target, whatsappText);
+    if (!this.deps.client.receiveEvolutionMessage) {
+      throw new ChatError("Adapter sem suporte ao canal Evolution", "store_error");
+    }
+    const messageId = generateRealtimeToken();
+    // O webhook pode voltar antes da resposta HTTP; registre o eco antes de enviar.
+    await this.deps.store.registerSentMessageId(session.id, messageId);
+    return this.deps.client.receiveEvolutionMessage({
+      numberId: normalizePhone(cfg.platformNumber), messageId,
+      remoteJid: toWhatsappJid(session.visitorPhone), pushName: session.visitorName, text,
+    });
   }
 
   /**
@@ -452,7 +518,7 @@ export class ChatBridge {
         status: "sent",
       });
       await this.deps.store.touchSession(session.id, now);
-      await this.deps.transport.publish(session.realtimeToken, { type: "message", message });
+      await this.publish(session, { type: "message", message });
 
       // Grupos de atendimento têm só plataforma + visitante. Com JIDs @lid o
       // telefone não dá para comparar (o LID não casa com visitorPhone), então a
@@ -496,7 +562,7 @@ export class ChatBridge {
         ? "owner"
         : "visitor";
 
-      await this.deps.transport.publish(session.realtimeToken, { type: "typing", isTyping, from });
+      await this.publish(session, { type: "typing", isTyping, from });
       return { handled: true };
     } catch (error) {
       console.error("[evolution-chat] presence não processado:", error);
@@ -520,7 +586,7 @@ export class ChatBridge {
       const session = await this.deps.store.getSessionByToken(token);
       if (session === null || session.status !== "active") return; // best-effort
 
-      await this.deps.transport.publish(session.realtimeToken, {
+      await this.publish(session, {
         type: "typing",
         isTyping,
         from: "visitor",
@@ -563,10 +629,10 @@ export class ChatBridge {
         body: opts.systemMessage,
         status: "sent",
       });
-      await this.deps.transport.publish(session.realtimeToken, { type: "message", message: notice });
+      await this.publish(session, { type: "message", message: notice });
     }
 
-    await this.deps.transport.publish(session.realtimeToken, { type: "session", status: "closed" });
+    await this.publish(session, { type: "session", status: "closed" });
 
     if (
       session.groupJid !== null &&
