@@ -40,7 +40,9 @@ import type { ChatLimiter } from "../bridge/types";
 import type { ChatConfig } from "../types";
 
 export interface ChatRoutesDeps {
-  bridge: ChatBridge;
+  // Public structural port: independently emitted declaration bundles must not
+  // require the private identity of a class imported from another subpath.
+  bridge: Pick<ChatBridge, "setConfig" | "history" | "sendVisitorMessage" | "startChat">;
   /** DI; default: permite tudo (o limite de sessões/IP de domínio vive no ChatBridge). */
   limiter?: ChatLimiter;
   /** DI (LMS: sha256(ip+salt)). Default: `() => null` → limiter nunca é acionado. */
@@ -55,7 +57,7 @@ export interface ChatRoutes {
 }
 
 export interface WebhookRouteDeps {
-  bridge: ChatBridge;
+  bridge: Pick<ChatBridge, "setConfig" | "handleWebhook">;
   getConfig: ChatRoutesDeps["getConfig"];
 }
 

@@ -113,6 +113,90 @@ Sirva `widget-embed/evolution-chat.iife.js` (copie para `public/` ou aponte para
 O widget monta dentro de um **shadow root** (o CSS `.ecw-*` é injetado lá dentro, isolando os dois
 lados). A global do bundle é `EvolutionChatEmbed`; incluir o script duas vezes não lança.
 
+## Canal Evolution: número direto, IA e atendimento humano
+
+Para a opção **Evolution** do cadastro de instâncias, configure `integration: "EVOLUTION"`
+no `ChatConfig` do servidor. `platformNumber` deve ser o **mesmo número cadastrado na
+instância**, com DDI, somente dígitos. Ele identifica a instância (`numberId`), enquanto
+o telefone preenchido pelo visitante identifica sua conversa.
+
+```ts
+await client.ensureInstance("atendimento-site", "EVOLUTION", "5511999999999");
+// Cria com number e qrcode: false caso a instância não exista. Não chamar connectQR.
+
+await client.setWebhook(
+  "atendimento-site",
+  "https://seusite.com/api/chat/webhook?token=SEU_SEGREDO",
+  ["MESSAGES_UPSERT", "SEND_MESSAGE"],
+  { webhookByEvents: false }, // uma URL para todos os eventos selecionados
+);
+
+bridge.setConfig({
+  ...config,
+  instance: "atendimento-site",
+  integration: "EVOLUTION",
+  platformNumber: "5511999999999",
+  createGroup: false,
+});
+```
+
+Se o host usa `createChatRoutes`, devolva esses campos em `getConfig`, pois as rotas
+resolvem a configuração a cada requisição. Se a instância já foi cadastrada no Manager,
+use seu nome e número existentes; `ensureInstance` não altera o canal de uma instância.
+
+- Grupos ficam **desabilitados** neste canal, mesmo se uma configuração antiga tiver
+  `createGroup: true`. Não há consulta de existência no WhatsApp nem configuração de
+  imagem de grupo. No painel consumidor, use `disabled={integration === "EVOLUTION"}`
+  no controle de grupos. O formulário de instâncias do Manager não pertence a este pacote.
+- O widget injeta a mensagem original em `POST /webhook/evolution`, com
+  `key.fromMe: false`, nome e JID do visitante. Isso alimenta as integrações de IA e
+  Chatwoot configuradas na instância; não envia a entrada como mensagem do atendente.
+- As respostas de IA e humano chegam por `SEND_MESSAGE` (ou `MESSAGES_UPSERT`), com
+  `key.fromMe: true` e o mesmo `key.remoteJid` do visitante. O SDK persiste e publica a
+  resposta no canal realtime correto, ignorando ecos e reentregas já processadas.
+- A entrada é persistida antes de acionar a IA; respostas rápidas entram no histórico
+  inicial. Ao conectar ou reconectar o realtime, o widget reconcilia o histórico para
+  recuperar mensagens que chegaram antes da assinatura.
+- Configure a IA e a caixa de atendimento humano na Evolution/Chatwoot. As regras de
+  transferência e pausa da IA continuam nessas integrações; este SDK transporta as
+  mensagens e não cria um painel de atendentes.
+- Ao migrar de grupos, inicie uma nova conversa: a sessão antiga de grupo não aceita
+  novos envios neste canal. A abertura seguinte encerra seu registro local e cria uma
+  sessão direta, sem sair ou alterar o grupo antigo no WhatsApp.
+- Adapters próprios de `EvolutionClient` precisam implementar `receiveEvolutionMessage`
+  para usar este canal. O método é opcional para preservar adapters existentes de Baileys.
+
+A ausência de `integration` mantém o comportamento anterior (Baileys).
+Contrato baseado no [canal Evolution oficial](https://github.com/EvolutionAPI/evolution-api/tree/main/src/api/integrations/channel/evolution).
+
+## Publicar no npm
+
+A skill de integração está em [skills/configure-evolution-chat.md](skills/configure-evolution-chat.md)
+e acompanha o pacote npm. Ela cobre o painel, os dois canais e o atendimento por IA/humano.
+
+Para publicar a próxima versão com suporte a Evolution (0.5.0), execute na raiz do projeto,
+avançando apenas se cada comando terminar sem erro:
+
+```powershell
+npm login
+npm version 0.5.0 --no-git-tag-version
+npm test
+npm run typecheck
+npm run lint
+npm run build
+npm pack --dry-run
+npm publish --access public
+npm view @erlancarreira/evolution-chat version
+```
+
+O comando de versão atualiza `package.json` e `package-lock.json` sem criar commit/tag.
+Registre os arquivos no Git conforme o fluxo do projeto. Se 0.5.0 já tiver sido publicada,
+escolha uma versão inédita. Depois, nos projetos consumidores:
+
+```powershell
+npm install @erlancarreira/evolution-chat@0.5.0
+```
+
 ## `ChatConfig`
 
 É o objeto que `getConfig` devolve, a cada request. O padrão é ler de settings do tenant, com os segredos vindos de env:

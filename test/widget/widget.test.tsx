@@ -500,6 +500,19 @@ describe("consentimento LGPD", () => {
 });
 
 describe("tempo real", () => {
+  it("reconcilia respostas recebidas antes da assinatura ao conectar o realtime", async () => {
+    const rt = createFakeRealtime();
+    renderWidget(rt);
+    await submitForm();
+    await waitFor(() => expect(rt.subscribed).toContain(RT_TOKEN));
+    fetchMock.fn.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({
+      session: { code: "A3F2", status: "active", visitorName: "João" },
+      messages: [msg("fast-reply", "owner", "Resposta rápida da IA")],
+    }) } as Response);
+    act(() => rt.status("open"));
+    await waitFor(() => expect(screen.getByText("Resposta rápida da IA")).toBeInTheDocument());
+  });
+
   it("(b) mensagem via subscribe com painel fechado → badge +1; abrir limpa o badge", async () => {
     const rt = createFakeRealtime();
     renderWidget(rt);

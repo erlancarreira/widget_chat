@@ -6,3 +6,4 @@
 export * from "./chat-routes";
 export type { ChatConfig } from "../types";
 export type { ChatLimiter, ChatLimiterResult } from "../bridge/types";
+export * from "./digest-routes";

@@ -3,7 +3,7 @@ name: configure-evolution-chat
 description: >-
   Instalar o pacote @erlancarreira/evolution-chat (chat de atendimento via WhatsApp /
   Evolution API) em um projeto Next.js + Supabase e montar o painel de administração
-  replicando o painel de referência do Aulivra. Inclui as 11 opções de configuração
+  replicando o painel de referência do Aulivra. Inclui seleção de canal Baileys/Evolution e opções de configuração
   (ativar, nome do projeto, número WhatsApp, URL/instância/apiKey da Evolution, mensagem
   de boas-vindas, fechar após X horas, sair do grupo ao fechar, criar grupo por visitante
   vs 1:1 direto, imagem de capa do grupo), as ações de staff (status de conexão, QR de
@@ -14,7 +14,7 @@ description: >-
 
 # Configurar Evolution Chat (`@erlancarreira/evolution-chat`)
 
-Skill para integrar o SDK de chat WhatsApp (baseado em Evolution API v2 / Baileys) em um
+Skill para integrar o SDK de chat (Evolution API v2 / Baileys ou canal EVOLUTION) em um
 projeto **Next.js (App Router) + Supabase**, entregando o mesmo conjunto de opções e
 funcionalidades do painel de referência (Aulivra).
 
@@ -25,6 +25,8 @@ funcionalidades do painel de referência (Aulivra).
   sem mexer em código.
 
 ## Pré-requisitos
+- Para o canal EVOLUTION, use a versão que inclui esse suporte (release planejada: 0.5.0).
+  A versão 0.4.0 não contém este fluxo. Confirme a versão publicada antes de instalar.
 - Conta Evolution API v2 acessível (URL base + apiKey). A instância pode ser criada pelo
   próprio SDK (`ensureInstance`).
 - Projeto Supabase (Postgres + Realtime habilitado).
@@ -93,13 +95,14 @@ create table if not exists public.platform_settings (
   updated_at  timestamptz
 );
 
--- Seeds das 11 opções do painel (valores padrão "off"/vazios).
+-- Seeds das opções do painel (valores padrão "off"/vazios).
 insert into public.platform_settings (key, value, description) values
   ('whatsapp_chat_enabled',        'off', 'Chat WhatsApp no site público (on/off).'),
   ('whatsapp_chat_project_name',   '',    'Nome do projeto usado no assunto do grupo.'),
   ('whatsapp_chat_number',         '',    'Número da plataforma que recebe (E.164, ex: 5511999998888).'),
   ('whatsapp_evolution_url',       '',    'URL base da Evolution API.'),
-  ('whatsapp_evolution_instance',  '',    'Nome da instância Baileys na Evolution.'),
+  ('whatsapp_evolution_instance',  '',    'Nome da instância na Evolution.'),
+  ('whatsapp_evolution_integration', 'WHATSAPP-BAILEYS', 'Canal: WHATSAPP-BAILEYS ou EVOLUTION.'),
   ('whatsapp_evolution_apikey',    '',    'API key da Evolution (SECRETO).'),
   ('whatsapp_chat_welcome',        '',    'Mensagem de boas-vindas do widget.'),
   ('whatsapp_chat_close_hours',    '24',  'Horas de inatividade para encerrar sessão (0 = nunca).'),
@@ -113,7 +116,7 @@ on conflict (key) do nothing;
 > O `webhook_token` é gerado automaticamente pelo painel na primeira leitura/gravação, se
 > estiver vazio — não precisa criá-lo manualmente.
 
-## Passo 3 — Settings (as 11 opções do painel)
+## Passo 3 — Settings (opções do painel)
 Mapeie cada chave `platform_settings` para o tipo `ChatConfig` (de
 `@erlancarreira/evolution-chat/next`). O `getChatConfig()` é resolvido por request e
 passado para as rotas via `getConfig`.
@@ -123,6 +126,8 @@ import type { ChatConfig } from "@erlancarreira/evolution-chat/next";
 
 export async function getChatConfig(): Promise<ChatConfig> {
   const s = await getPlatformSettings(); // sua leitura do key-value store
+  const integration = s.whatsapp_evolution_integration === "EVOLUTION"
+    ? "EVOLUTION" : "WHATSAPP-BAILEYS";
   let webhookToken = (s.whatsapp_chat_webhook_token ?? "").trim();
   if (webhookToken === "") {
     webhookToken = randomBytes(24).toString("base64url"); // gera + persiste se vazio
@@ -134,11 +139,12 @@ export async function getChatConfig(): Promise<ChatConfig> {
     platformNumber: s.whatsapp_chat_number ?? "",
     evolutionUrl: s.whatsapp_evolution_url ?? "",
     instance: s.whatsapp_evolution_instance ?? "",
+    integration,
     apiKey: s.whatsapp_evolution_apikey ?? "",
     welcome: s.whatsapp_chat_welcome ?? "",
     closeHours: parseCloseHours(s.whatsapp_chat_close_hours), // >=0, senão 0
     leaveOnClose: s.whatsapp_chat_leave_on_close === "on",
-    createGroup: s.whatsapp_chat_create_group !== "off",       // on => grupo por visitante
+    createGroup: integration !== "EVOLUTION" && s.whatsapp_chat_create_group !== "off",
     groupImage: (s.whatsapp_chat_group_image ?? "").trim(),
     webhookToken,
   };
@@ -225,15 +231,25 @@ Replique o `ChatSettingsCard` com:
 9. `whatsapp_chat_leave_on_close` — Sair do grupo ao fechar (Switch)
 10. `whatsapp_chat_create_group` — Criar grupo por visitante (Switch; **off** = 1:1 direto)
 11. `whatsapp_chat_group_image` — Imagem de capa do grupo (upload p/ bucket público)
+12. `whatsapp_evolution_integration` — Canal: Baileys ou Evolution.
+
+No canal **Evolution**, o número é o mesmo cadastrado na instância (DDI + número,
+somente dígitos). Desabilite criar grupo, imagem de grupo e sair do grupo; salve
+`createGroup: false`. O SDK também bloqueia grupos se a configuração antiga estiver ligada.
+Oculte QR e desconectar WhatsApp: neste canal, cadastre o número diretamente.
 
 **Ações de staff** (todas atrás de auth `platform_admin`):
 - `getChatConnectionStatus` → `client.getConnectionState(instance)` ("open"|"connecting"|"close")
-- `getChatConnectQR` → `client.ensureInstance(instance)` + `client.connectQR(instance)` (QR base64 + pairing code)
-- `setupChatWebhook` → `client.ensureInstance(instance)` + `client.setWebhook(instance, url, EVENTS)` onde
+- `getChatConnectQR` → apenas Baileys: `client.ensureInstance(instance)` + `client.connectQR(instance)`.
+- Cadastrar Evolution → `client.ensureInstance(instance, "EVOLUTION", platformNumber)`, sem `connectQR`.
+  Uma instância existente não muda de canal por essa chamada; use nome/número compatíveis.
+- `setupChatWebhook` → `client.ensureInstance(instance, integration, platformNumber)` +
+  `client.setWebhook(instance, url, EVENTS, { webhookByEvents: false })` onde
   `url = `${baseUrl}/api/chat/webhook?token=${token}`` e
-  `EVENTS = ["MESSAGES_UPSERT", "GROUP_PARTICIPANTS_UPDATE"]`
-- `sendChatTestMessage(number)` → `normalizePhone(number)` + `client.sendText(instance, jid, "🧪 Teste...")`
-- `disconnectChat` → `client.logout(instance)`
+  `EVENTS = integration === "EVOLUTION" ? ["MESSAGES_UPSERT", "SEND_MESSAGE"] : ["MESSAGES_UPSERT", "GROUP_PARTICIPANTS_UPDATE", "PRESENCE_UPDATE"]`.
+- `sendChatTestMessage(number)` → Baileys: `normalizePhone(number)` + `client.sendText(instance, jid, "🧪 Teste...")`.
+  Em Evolution, teste pelo widget com uma sessão real; `sendText` representa a resposta do atendente.
+- `disconnectChat` → apenas Baileys: `client.logout(instance)`.
 - `uploadChatGroupImage(formData)` → upload p/ bucket público (ex.: `chat-assets`, 5 MB, `public:true`) e retorna URL
 
 Nunca retorne `apiKey`/`webhookToken` ao cliente; só a URL pública do webhook (que contém o
@@ -241,10 +257,21 @@ token de callback) é segura de expor ao admin.
 
 ## Passo 7 — Webhook na Evolution
 Aponte a instância para `https://<seu-dominio>/api/chat/webhook?token=<webhookToken>` com os
-eventos `MESSAGES_UPSERT` e `GROUP_PARTICIPANTS_UPDATE`. **Precisa de URL pública** — em
+eventos selecionados no passo anterior e `webhookByEvents: false` (rota única).
+`webhookByEvents: true` acrescenta sufixos à URL; não é o filtro de eventos.
+**Precisa de URL pública** — em
 localhost a Evolution não consegue chamar de volta (use Vercel/túnel para testar).
 
 ## Funcionalidades entregues (grátis com o SDK)
+- **Evolution com IA e humano:** o SDK envia a entrada a `/webhook/evolution`, com
+  `numberId` igual ao número cadastrado, `key.fromMe: false` e `remoteJid` do visitante.
+  Respostas `SEND_MESSAGE`/`MESSAGES_UPSERT` com `fromMe: true` retornam à mesma conversa.
+  Configure IA e Chatwoot na instância; transferência para humano e pausa da IA são
+  responsabilidades dessas integrações, não do widget. Nunca use `sendText` como entrada do visitante.
+- **Respostas rápidas:** entrada persistida antes de acionar a IA e histórico reconciliado
+  ao conectar/reconectar realtime. Adapters próprios precisam de `receiveEvolutionMessage`.
+- **Migração de grupos para Evolution:** sessão antiga é encerrada localmente; abra nova
+  conversa direta. O SDK não sai nem altera o grupo WhatsApp antigo nessa migração.
 - **Grupo por visitante** (padrão) ou **conversa 1:1 direta** (`createGroup: false`).
 - **Mensagens de sistema** no chat (entrou/saiu/removido) — `direction: "system"`.
 - **Limpeza de grupos órfãos**: ao sair/ser removido (`visitor_left`) ou quando o destino
@@ -257,7 +284,7 @@ localhost a Evolution não consegue chamar de volta (use Vercel/túnel para test
 
 ## Armadilhas (gotchas)
 - **Não use `file:../evolution-chat`** como dependência — funciona localmente no Windows via
-  junction, mas o Vercel não acha o caminho e o build quebra. Sempre `^0.1.1` do npm.
+  junction, mas o Vercel não acha o caminho e o build quebra. Use uma versão publicada no npm.
 - O `ChatError` é duplicado em cada bundle do tsup: jamais compare com `instanceof` entre
   subpaths; as rotas mapeiam status por `code` (duck-typing).
 - Supabase Realtime deve estar habilitado no projeto.
@@ -266,7 +293,14 @@ localhost a Evolution não consegue chamar de volta (use Vercel/túnel para test
 ## Verificação
 1. `npm run build` do projeto passa (SDK resolvido do registry).
 2. Painel: salvar config e clicar em "Configurar webhook" retorna a URL com token.
-3. "Conectar (QR)" mostra QR/pairing; status fica "open" após escanear.
+3. Baileys: "Conectar (QR)" mostra QR/pairing; status fica "open" após escanear.
 4. Site público: abrir widget, enviar mensagem → chega no WhatsApp da empresa (grupo ou 1:1).
 5. Responder no WhatsApp → aparece no widget via realtime.
 6. Sair do grupo no WhatsApp → mensagem de sistema "saiu" + sessão fechada + empresa sai.
+7. Evolution: cadastrar número sem QR; controles de grupo desabilitados; abrir widget e
+   enviar mensagem deve acionar a IA/caixa de atendimento configurada, sem criar grupo.
+8. Responder pela IA e por humano: ambas aparecem no widget do visitante correto.
+   Abrir dois visitantes e verificar isolamento; reentregar webhook e verificar ausência de duplicatas.
+9. Verificar resposta rápida da IA e reconexão do widget; o histórico deve recuperar as respostas.
+
+Referência de configuração e publicação: [README](../README.md).
